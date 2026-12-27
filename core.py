@@ -5,10 +5,13 @@ from __future__ import annotations
 import html as html_lib
 import os
 import re
+import shutil
 import socket
+import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -307,6 +310,243 @@ def guess_filename(result: CheckResult, candidate: VideoCandidate, index: int = 
     return stem + ".mp4"
 
 
+ARCHIVE_TS_RE = re.compile(r"/web/(\d{4,14})[a-z_]*/", re.I)
+
+
+def _archive_url_for(url: str, timestamp: str) -> str:
+    return f"https://web.archive.org/web/{timestamp}id_/{url}"
+
+
+def parse_master_playlist(text: str, base_url: str) -> List[Tuple[int, str]]:
+    """解析 master m3u8，返回按带宽从高到低排序的 (bandwidth, variant_url)。"""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    variants = []
+    for i, line in enumerate(lines):
+        if not line.upper().startswith("#EXT-X-STREAM-INF"):
+            continue
+        bandwidth = 0
+        m = re.search(r"BANDWIDTH=(\d+)", line)
+        if m:
+            bandwidth = int(m.group(1))
+        j = i + 1
+        while j < len(lines) and lines[j].startswith("#"):
+            j += 1
+        if j < len(lines):
+            url = urljoin(base_url, lines[j])
+            if url not in [u for _, u in variants]:
+                variants.append((bandwidth, url))
+    variants.sort(key=lambda x: -x[0])
+    return variants
+
+
+def parse_media_playlist(text: str, base_url: str) -> List[Tuple[str, str]]:
+    """解析媒体 m3u8，返回 [(kind, url)]，kind 为 map 或 seg。"""
+    entries = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.upper().startswith("#EXT-X-MAP"):
+            m = re.search(r'URI="([^"]+)"', line)
+            if m:
+                entries.append(("map", urljoin(base_url, m.group(1))))
+        elif not line.startswith("#"):
+            entries.append(("seg", urljoin(base_url, line)))
+    return entries
+
+
+def find_ffmpeg() -> Optional[str]:
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and os.path.exists(exe):
+            return exe
+    except Exception:
+        pass
+    return shutil.which("ffmpeg")
+
+
+def _fetch_text(url: str, sessions: List[requests.Session], timeout: int = 45):
+    last_err = ""
+    for sess in sessions:
+        try:
+            resp = sess.get(url, timeout=timeout)
+            if resp.status_code != 200:
+                last_err = f"HTTP {resp.status_code}"
+                continue
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            text = _decode_page(resp.content)
+            if "text/html" in content_type or text.lstrip().lower().startswith("<!doctype html"):
+                last_err = "Wayback 返回了网页（未存档）"
+                continue
+            return text, None
+        except requests.RequestException as exc:
+            last_err = str(exc)[:160]
+    return None, last_err or "请求失败"
+
+
+def _download_http_to(url: str, dest: Path, sessions: List[requests.Session], timeout: int = 90) -> Optional[str]:
+    last_err = ""
+    for sess in sessions:
+        try:
+            with sess.get(url, stream=True, timeout=timeout) as resp:
+                if resp.status_code != 200:
+                    last_err = f"HTTP {resp.status_code}"
+                    continue
+                content_type = (resp.headers.get("Content-Type") or "").lower()
+                if "text/html" in content_type:
+                    last_err = "Wayback 返回了网页（未存档）"
+                    continue
+                size = 0
+                with open(dest, "wb") as f:
+                    for chunk in resp.iter_content(256 * 1024):
+                        if chunk:
+                            f.write(chunk)
+                            size += len(chunk)
+                if size <= 0:
+                    last_err = "内容为空"
+                    continue
+                return None
+        except requests.RequestException as exc:
+            last_err = str(exc)[:160]
+    return last_err or "下载失败"
+
+
+def download_hls_video(
+    candidate: VideoCandidate,
+    dest_path: Path,
+    session: requests.Session,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+    fallback_session: Optional[requests.Session] = None,
+) -> Path:
+    """下载已存档的 m3u8：拉取所有片段，用 ffmpeg 合成 mp4；不行就退回 .ts。"""
+    sessions = [session] + ([fallback_session] if fallback_session is not None else [])
+    dest_path = Path(dest_path)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    m = ARCHIVE_TS_RE.search(candidate.archived_url)
+    timestamp = m.group(1) if m else "2"
+
+    text, err = _fetch_text(candidate.archived_url, sessions)
+    if not text or "#EXTM3U" not in text.upper():
+        raise RuntimeError(f"m3u8 播放列表未被存档：{err or '内容不是 m3u8'}")
+
+    media_text = text
+    media_url = candidate.url
+    if "#EXT-X-STREAM-INF" in text.upper():
+        variants = parse_master_playlist(text, candidate.url)
+        media_text = None
+        for _, variant_url in variants:
+            vt, _ = _fetch_text(_archive_url_for(variant_url, timestamp), sessions)
+            if vt and "#EXTM3U" in vt.upper():
+                media_text = vt
+                media_url = variant_url
+                break
+        if not media_text:
+            raise RuntimeError("m3u8 子播放列表未被存档，无法下载")
+
+    for raw in media_text.splitlines():
+        line = raw.strip().upper()
+        if line.startswith("#EXT-X-KEY") and "METHOD=NONE" not in line:
+            raise RuntimeError("加密 m3u8（AES-128）暂不支持")
+
+    entries = parse_media_playlist(media_text, media_url)
+    seg_entries = [e for e in entries if e[0] == "seg"]
+    if not seg_entries:
+        raise RuntimeError("m3u8 里没有视频片段")
+    entries = [e for e in entries if e[0] == "map"] + seg_entries
+
+    tmpdir = Path(tempfile.mkdtemp(prefix="wayback_hls_", dir=str(dest_path.parent)))
+    try:
+        total_units = len(entries) + 1
+        done_units = 1
+        if progress_cb:
+            progress_cb(done_units, total_units)
+        local_map = {}
+        seg_files = []
+        for kind, url in entries:
+            path_ext = Path(urlparse(url).path).suffix.lower()
+            if path_ext not in (".ts", ".m4s", ".mp4", ".aac", ".m4a"):
+                path_ext = ".ts"
+            if kind == "map":
+                local_name = "init" + path_ext
+            else:
+                local_name = f"seg_{len(seg_files):05d}" + path_ext
+                seg_files.append(local_name)
+            derr = _download_http_to(_archive_url_for(url, timestamp), tmpdir / local_name, sessions)
+            if derr:
+                raise RuntimeError(f"m3u8 片段未被存档（{local_name}）：{derr}")
+            local_map[url] = local_name
+            done_units += 1
+            if progress_cb:
+                progress_cb(done_units, total_units)
+
+        # 生成本地播放列表
+        out_lines = []
+        for raw in media_text.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            upper = line.upper()
+            if upper.startswith("#EXT-X-MAP"):
+                mm = re.search(r'URI="([^"]+)"', line)
+                if mm:
+                    abs_url = urljoin(media_url, mm.group(1))
+                    lname = local_map.get(abs_url)
+                    if lname:
+                        out_lines.append(f'#EXT-X-MAP:URI="{lname}"')
+                        continue
+                out_lines.append(line)
+            elif line.startswith("#"):
+                if upper.startswith("#EXT-X-ENDLIST"):
+                    continue
+                out_lines.append(line)
+            else:
+                abs_url = urljoin(media_url, line)
+                out_lines.append(local_map.get(abs_url, line))
+        if not any(l.upper().startswith("#EXT-X-ENDLIST") for l in out_lines):
+            out_lines.append("#EXT-X-ENDLIST")
+        local_m3u8 = tmpdir / "local.m3u8"
+        local_m3u8.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+        ffmpeg = find_ffmpeg()
+        if ffmpeg:
+            tmp_out = dest_path.with_name(dest_path.stem + ".tmp.mp4")
+            cmd = [
+                ffmpeg, "-y", "-loglevel", "error",
+                "-allowed_extensions", "ALL",
+                "-protocol_whitelist", "file,crypto,data,http,https,tcp,tls",
+                "-i", str(local_m3u8), "-c", "copy",
+                "-movflags", "+faststart", str(tmp_out),
+            ]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+            except Exception:
+                proc = None
+            if proc is not None and proc.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 0:
+                os.replace(tmp_out, dest_path)
+                if progress_cb:
+                    progress_cb(total_units, total_units)
+                return dest_path
+            try:
+                if tmp_out.exists():
+                    tmp_out.unlink()
+            except OSError:
+                pass
+
+        # ffmpeg 不可用或合成失败：直接把 TS 拼接成 .ts（VLC 等播放器可播）
+        ts_out = dest_path.with_suffix(".ts")
+        with open(ts_out, "wb") as out:
+            for name in seg_files:
+                out.write((tmpdir / name).read_bytes())
+        if ts_out.stat().st_size <= 0:
+            raise RuntimeError("合并后的视频为空")
+        if progress_cb:
+            progress_cb(total_units, total_units)
+        return ts_out
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def download_video(
     candidate: VideoCandidate,
     dest_path: Path,
@@ -314,9 +554,11 @@ def download_video(
     progress_cb: Optional[Callable[[int, int], None]] = None,
     fallback_session: Optional[requests.Session] = None,
 ) -> Path:
-    """下载已确认存档的 mp4 到 dest_path。失败抛 RuntimeError。"""
+    """下载已确认存档的视频到 dest_path。失败抛 RuntimeError。"""
+    if candidate.kind == "m3u8":
+        return download_hls_video(candidate, dest_path, session, progress_cb, fallback_session)
     if candidate.kind != "mp4":
-        raise RuntimeError("当前仅直接下载 mp4，m3u8 需另行处理")
+        raise RuntimeError(f"不支持的视频类型：{candidate.kind}")
     dest_path = Path(dest_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")

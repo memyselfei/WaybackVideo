@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-from core import extract_video_candidates, guess_filename, CheckResult, parse_wayback_url, format_size
+from core import (
+    extract_video_candidates, guess_filename, CheckResult, parse_wayback_url,
+    format_size, parse_master_playlist, parse_media_playlist,
+)
 
 
 FIXTURE = r'''
@@ -54,3 +57,37 @@ def test_format_size():
     assert format_size(None) == ""
     assert format_size(123) == "123 B"
     assert format_size(2 * 1024 * 1024) == "2.0 MB"
+
+
+def test_parse_master_playlist():
+    text = """#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=632000,RESOLUTION=480x270
+low/pl.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2176000,RESOLUTION=1280x720
+high/pl.m3u8
+"""
+    variants = parse_master_playlist(
+        text, "https://video.twimg.com/ext_tw_video/1/pu/"
+    )
+    assert len(variants) == 2
+    assert variants[0][0] == 2176000
+    assert variants[0][1] == "https://video.twimg.com/ext_tw_video/1/pu/high/pl.m3u8"
+    assert variants[1][0] == 632000
+
+
+def test_parse_media_playlist():
+    text = """#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:2.0,
+seg1.m4s
+#EXTINF:2.0,
+https://video.twimg.com/a/seg2.m4s
+#EXT-X-ENDLIST
+"""
+    entries = parse_media_playlist(text, "https://video.twimg.com/ext_tw_video/1/pu/pl/")
+    assert entries == [
+        ("map", "https://video.twimg.com/ext_tw_video/1/pu/pl/init.mp4"),
+        ("seg", "https://video.twimg.com/ext_tw_video/1/pu/pl/seg1.m4s"),
+        ("seg", "https://video.twimg.com/a/seg2.m4s"),
+    ]

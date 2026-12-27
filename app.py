@@ -259,8 +259,7 @@ class App:
         state = "disabled" if busy else "normal"
         self.btn_check.configure(state=state)
         if not busy:
-            has_dl = any(r.has_downloadable and any(c.kind == "mp4" for c in r.candidates)
-                         for r in self.results)
+            has_dl = any(r.has_downloadable for r in self.results)
             self.btn_download.configure(state="normal" if has_dl else "disabled")
         else:
             self.btn_download.configure(state="disabled")
@@ -331,8 +330,11 @@ class App:
             return
         for ci, cand in enumerate(result.candidates):
             if cand.status == "available":
-                size = format_size(cand.size)
-                msg = "已存档，可下载" + (f"（约 {size}）" if size else "")
+                if cand.kind == "m3u8":
+                    msg = "已存档，可下载（HLS 流，自动合成 mp4）"
+                else:
+                    size = format_size(cand.size)
+                    msg = "已存档，可下载" + (f"（约 {size}）" if size else "")
                 tag = "ok"
                 label = "✅ 可下载"
             elif cand.status == "not_archived":
@@ -352,7 +354,7 @@ class App:
         self._set_busy(False)
         if kind == "check":
             total = len(self.results)
-            good = sum(1 for r in self.results if r.has_downloadable and any(c.kind == "mp4" for c in r.candidates))
+            good = sum(1 for r in self.results if r.has_downloadable)
             shell = sum(1 for r in self.results if r.page_status == "ok" and r.candidates and not r.has_downloadable)
             self.status_var.set(f"检测完成：{total} 条，{good} 条可下载，{shell} 条空壳")
             self._log("检测完成。")
@@ -374,12 +376,13 @@ class App:
             return
         jobs = []
         for ri, result in enumerate(self.results):
-            ready = [c for c in result.candidates if c.status == "available" and c.kind == "mp4"]
+            ready = [c for c in result.candidates
+                     if c.status == "available" and c.kind in ("mp4", "m3u8")]
             for k, cand in enumerate(ready, 1):
                 filename = guess_filename(result, cand, k if len(ready) > 1 else 0)
                 jobs.append((cand, self.output_dir / filename))
         if not jobs:
-            messagebox.showinfo(APP_TITLE, "没有可下载的 mp4。")
+            messagebox.showinfo(APP_TITLE, "没有可下载的视频。")
             return
         if not messagebox.askyesno(
             APP_TITLE, f"将下载 {len(jobs)} 个视频到：\n{self.output_dir}\n\n继续？"
@@ -408,9 +411,9 @@ class App:
                         else:
                             self._enqueue("status", f"下载中 {_i}/{len(jobs)}：{_name} {format_size(done)}")
                 try:
-                    download_video(cand, dest, primary, cb, fallback)
+                    saved = download_video(cand, dest, primary, cb, fallback)
                     ok += 1
-                    self._enqueue("log", f"  ✅ 已保存：{dest}")
+                    self._enqueue("log", f"  ✅ 已保存：{saved}")
                 except Exception as exc:
                     self._enqueue("log", f"  ❌ {dest.name} 失败：{exc}")
             self._enqueue("log", f"下载结束：成功 {ok}/{len(jobs)}")
