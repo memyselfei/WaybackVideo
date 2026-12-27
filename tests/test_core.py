@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 from core import (
-    extract_video_candidates, guess_filename, CheckResult, parse_wayback_url,
-    format_size, parse_master_playlist, parse_media_playlist,
+    extract_video_candidates, extract_photo_groups, guess_filename, CheckResult,
+    parse_wayback_url, format_size, parse_master_playlist, parse_media_playlist,
+    site_folder_name, guess_photo_filename,
 )
 
 
@@ -10,6 +11,7 @@ FIXTURE = r'''
 <video poster="https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/abc.jpg" playsinline>
   <source src="https://video.twimg.com/ext_tw_video/1234567890/pu/vid/avc1/720x720/abc.mp4?tag=12" type="video/mp4">
 </video>
+<img src="https://pbs.twimg.com/media/PHOTO1?format=jpg&name=large">
 <script>
   window.__INITIAL_STATE__ = {"video_url": "https:\/\/video.twimg.com\/amplify_video\/987654321\/vid\/avc1\/720x1280\/def.mp4"};
   var hls = "https://video.twimg.com\/ext_tw_video\/1234567890\/pu\/pl\/abc.m3u8";
@@ -73,6 +75,33 @@ high/pl.m3u8
     assert variants[0][0] == 2176000
     assert variants[0][1] == "https://video.twimg.com/ext_tw_video/1/pu/high/pl.m3u8"
     assert variants[1][0] == 632000
+
+
+def test_extract_photo_groups():
+    html = '''
+    <img src="https://web.archive.org/web/20240101000000im_/https://pbs.twimg.com/media/ABC123?format=jpg&amp;name=large">
+    <img src="https://pbs.twimg.com/media/ABC123?format=jpg&name=small">
+    <img src="https://pbs.twimg.com/media/DEF456?format=png&amp;name=orig">
+    <img src="https://pbs.twimg.com/profile_images/123/avatar.jpg">
+    <img src="https://pbs.twimg.com/ext_tw_video_thumb/999/pu/img/poster.jpg">
+    '''
+    groups = extract_photo_groups(html, "20240101000000")
+    assert len(groups) == 2
+    # 第一张：large 排在 small 前面，并且优先用存档里重写过的链接
+    assert groups[0][0].url == "https://pbs.twimg.com/media/ABC123?format=jpg&name=large"
+    assert "web.archive.org/web/20240101000000im_/https://pbs.twimg.com/media/ABC123" in groups[0][0].archived_url
+    assert groups[0][1].url.endswith("name=small")
+    assert groups[1][0].url == "https://pbs.twimg.com/media/DEF456?format=png&name=orig"
+
+
+def test_site_folder_and_photo_filename():
+    r1 = CheckResult(input_url="", original_url="https://x.com/u/status/777888")
+    r2 = CheckResult(input_url="", original_url="https://twitter.com/u/status/777888")
+    assert site_folder_name(r1) == "twitter.com"
+    assert site_folder_name(r2) == "twitter.com"
+    group = extract_photo_groups('<img src="https://pbs.twimg.com/media/XYZ?format=png&name=orig">', "20240101000000")
+    photo = group[0][0]
+    assert guess_photo_filename(r1, photo, 2) == "tweet_777888_p2.png"
 
 
 def test_parse_media_playlist():

@@ -12,7 +12,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 
@@ -31,6 +31,12 @@ VIDEO_URL_RE = re.compile(
     r"(?:https?:)?//video\.twimg\.com/[^\s\"'<>\\]+",
     re.I,
 )
+PHOTO_URL_RE = re.compile(
+    r"(?:(?:https?:)?//web\.archive\.org/web/[^/\s\"'<>\\]+/)?"
+    r"(?:https?:)?//pbs\.twimg\.com/media/[^\s\"'<>\\]+",
+    re.I,
+)
+PHOTO_ID_RE = re.compile(r"pbs\.twimg\.com/media/([A-Za-z0-9_-]+)")
 STATUS_ID_RE = re.compile(r"/status(?:es)?/(\d+)", re.I)
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 
@@ -65,10 +71,15 @@ class CheckResult:
     original_url: str = ""
     page_title: str = ""
     candidates: List[VideoCandidate] = field(default_factory=list)
+    photos: List[VideoCandidate] = field(default_factory=list)
 
     @property
     def has_downloadable(self) -> bool:
         return any(c.status == "available" for c in self.candidates)
+
+    @property
+    def has_downloadable_photo(self) -> bool:
+        return any(p.status == "available" for p in self.photos)
 
 
 def parse_wayback_url(url: str):
@@ -227,6 +238,105 @@ def extract_video_candidates(page_text: str, timestamp: str) -> List[VideoCandid
     return items
 
 
+def _photo_quality(url: str) -> int:
+    query = parse_qs(urlparse(url).query)
+    name = (query.get("name") or [""])[0].lower()
+    return {"orig": 4, "large": 3, "medium": 2, "small": 1}.get(name, 0)
+
+
+def extract_photo_groups(page_text: str, timestamp: str) -> List[List[VideoCandidate]]:
+    """从推文存档页提取 pbs.twimg.com/media/... 的照片，按媒体 ID 分组。"""
+    text = _clean_text(page_text)
+    grouped: dict[str, List[VideoCandidate]] = {}
+    order: List[str] = []
+
+    for match in PHOTO_URL_RE.finditer(text):
+        raw = match.group(0).strip().rstrip(").,;]}>\"'")
+        if not raw:
+            continue
+        archived_url = ""
+        if "web.archive.org/web/" in raw:
+            archived_url = raw if raw.startswith("http") else "https:" + raw
+            inner = re.search(r"(?:https?:)?//pbs\.twimg\.com/.+$", raw, re.I)
+            if not inner:
+                continue
+            url = inner.group(0)
+            if url.startswith("//"):
+                url = "https:" + url
+        else:
+            url = raw if raw.startswith("http") else "https:" + raw
+            archived_url = f"https://web.archive.org/web/{timestamp}id_/{url}"
+        id_match = PHOTO_ID_RE.search(url)
+        if not id_match:
+            continue
+        media_id = id_match.group(1)
+        query = parse_qs(urlparse(url).query)
+        fmt = (query.get("format") or [""])[0].lower()
+        if fmt not in ("jpg", "jpeg", "png", "webp"):
+            ext = Path(urlparse(url).path).suffix.lower().lstrip(".")
+            fmt = ext if ext in ("jpg", "jpeg", "png", "webp") else "jpg"
+        if fmt == "jpeg":
+            fmt = "jpg"
+        if media_id not in grouped:
+            grouped[media_id] = []
+            order.append(media_id)
+        # 同一 URL 去重
+        if any(c.url == url for c in grouped[media_id]):
+            continue
+        grouped[media_id].append(
+            VideoCandidate(url=url, kind="photo", archived_url=archived_url, detail=fmt)
+        )
+
+    groups: List[List[VideoCandidate]] = []
+    for media_id in order:
+        found = sorted(grouped[media_id], key=lambda c: -_photo_quality(c.url))
+        fmt = found[0].detail or "jpg"
+        variants: List[VideoCandidate] = []
+
+        def add(url: str, archived: str):
+            if any(v.url == url for v in variants):
+                return
+            variants.append(VideoCandidate(
+                url=url, kind="photo", archived_url=archived, detail=fmt
+            ))
+
+        # 先试页面里实际出现、且 Wayback 重写过的版本（最容易命中）
+        for c in found:
+            add(c.url, c.archived_url)
+        for name in ("orig", "large", "medium"):
+            url = f"https://pbs.twimg.com/media/{media_id}?format={fmt}&name={name}"
+            add(url, f"https://web.archive.org/web/{timestamp}id_/{url}")
+        legacy = f"https://pbs.twimg.com/media/{media_id}.{fmt}"
+        add(legacy, f"https://web.archive.org/web/{timestamp}id_/{legacy}")
+        groups.append(variants)
+    return groups
+
+
+def site_folder_name(result: "CheckResult") -> str:
+    host = (urlparse(result.original_url or result.input_url).hostname or "").lower()
+    if host.startswith("www.") or host.startswith("mobile."):
+        host = host.split(".", 1)[1] if "." in host else host
+    aliases = {"x.com": "twitter.com"}
+    host = aliases.get(host, host) or "unknown"
+    safe = re.sub(r"[^a-z0-9.-]+", "_", host).strip(".")
+    return safe or "unknown"
+
+
+def photo_extension(candidate: VideoCandidate) -> str:
+    query = parse_qs(urlparse(candidate.url).query)
+    fmt = (query.get("format") or [""])[0].lower()
+    if fmt in ("jpg", "jpeg", "png", "webp"):
+        return "jpg" if fmt == "jpeg" else fmt
+    ext = Path(urlparse(candidate.url).path).suffix.lower().lstrip(".")
+    return ext if ext in ("jpg", "jpeg", "png", "webp") else "jpg"
+
+
+def guess_photo_filename(result: CheckResult, photo: VideoCandidate, index: int) -> str:
+    status = STATUS_ID_RE.search(result.original_url or result.input_url)
+    stem = f"tweet_{status.group(1)}" if status else "wayback_photo"
+    return f"{stem}_p{index}.{photo_extension(photo)}"
+
+
 def probe_archived(candidate: VideoCandidate, session: requests.Session, timeout: int = 40) -> VideoCandidate:
     try:
         resp = session.get(
@@ -292,13 +402,34 @@ def analyze_link(url: str, session: requests.Session, fallback_session: Optional
         if cand.status == "error" and fallback_session is not None:
             probe_archived(cand, fallback_session)
     result.candidates = candidates
+
+    photos: List[VideoCandidate] = []
+    for group in extract_photo_groups(page_text, timestamp):
+        chosen = None
+        for cand in group:
+            probe_archived(cand, session)
+            if cand.status == "error" and fallback_session is not None:
+                probe_archived(cand, fallback_session)
+            if cand.status == "available":
+                chosen = cand
+                break
+        photos.append(chosen or group[0])
+    result.photos = photos
+
     result.page_status = "ok"
-    if not candidates:
-        result.message = "未发现视频链接：可能只是图片/文字页，或存档里没有视频代码（空壳）"
-    elif result.has_downloadable:
-        result.message = "视频文件已被 Wayback 存档，可以下载"
+    if not candidates and not photos:
+        result.message = "未发现视频或照片：可能只是文字页，或存档里没有媒体代码（空壳）"
     else:
-        result.message = "空壳：页面里有视频地址，但视频文件本身没被存档"
+        if candidates:
+            video_msg = "视频可下载" if result.has_downloadable else "视频未存档（空壳）"
+        else:
+            video_msg = "无视频"
+        if photos:
+            photo_ok = sum(1 for p in photos if p.status == "available")
+            photo_msg = f"照片 {len(photos)} 张，{photo_ok} 张可下载"
+        else:
+            photo_msg = "无照片"
+        result.message = f"{video_msg}；{photo_msg}"
     return result
 
 
@@ -385,7 +516,8 @@ def _fetch_text(url: str, sessions: List[requests.Session], timeout: int = 45):
     return None, last_err or "请求失败"
 
 
-def _download_http_to(url: str, dest: Path, sessions: List[requests.Session], timeout: int = 90) -> Optional[str]:
+def _download_http_to(url: str, dest: Path, sessions: List[requests.Session], timeout: int = 90,
+                      on_bytes: Optional[Callable[[int], None]] = None) -> Optional[str]:
     last_err = ""
     for sess in sessions:
         try:
@@ -403,6 +535,8 @@ def _download_http_to(url: str, dest: Path, sessions: List[requests.Session], ti
                         if chunk:
                             f.write(chunk)
                             size += len(chunk)
+                            if on_bytes:
+                                on_bytes(size)
                 if size <= 0:
                     last_err = "内容为空"
                     continue
@@ -459,8 +593,13 @@ def download_hls_video(
     try:
         total_units = len(entries) + 1
         done_units = 1
-        if progress_cb:
-            progress_cb(done_units, total_units)
+        bytes_acc = 0
+
+        def emit_progress():
+            if progress_cb:
+                progress_cb(done_units, total_units, bytes_acc)
+
+        emit_progress()
         local_map = {}
         seg_files = []
         for kind, url in entries:
@@ -472,13 +611,19 @@ def download_hls_video(
             else:
                 local_name = f"seg_{len(seg_files):05d}" + path_ext
                 seg_files.append(local_name)
-            derr = _download_http_to(_archive_url_for(url, timestamp), tmpdir / local_name, sessions)
+
+            def on_seg_bytes(_n: int, _seg_start=bytes_acc):
+                nonlocal bytes_acc
+                bytes_acc = _seg_start + _n
+                emit_progress()
+
+            derr = _download_http_to(_archive_url_for(url, timestamp), tmpdir / local_name, sessions,
+                                     on_bytes=on_seg_bytes)
             if derr:
                 raise RuntimeError(f"m3u8 片段未被存档（{local_name}）：{derr}")
             local_map[url] = local_name
             done_units += 1
-            if progress_cb:
-                progress_cb(done_units, total_units)
+            emit_progress()
 
         # 生成本地播放列表
         out_lines = []
@@ -525,7 +670,7 @@ def download_hls_video(
             if proc is not None and proc.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 0:
                 os.replace(tmp_out, dest_path)
                 if progress_cb:
-                    progress_cb(total_units, total_units)
+                    progress_cb(total_units, total_units, bytes_acc)
                 return dest_path
             try:
                 if tmp_out.exists():
@@ -541,7 +686,7 @@ def download_hls_video(
         if ts_out.stat().st_size <= 0:
             raise RuntimeError("合并后的视频为空")
         if progress_cb:
-            progress_cb(total_units, total_units)
+            progress_cb(total_units, total_units, bytes_acc)
         return ts_out
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -557,8 +702,8 @@ def download_video(
     """下载已确认存档的视频到 dest_path。失败抛 RuntimeError。"""
     if candidate.kind == "m3u8":
         return download_hls_video(candidate, dest_path, session, progress_cb, fallback_session)
-    if candidate.kind != "mp4":
-        raise RuntimeError(f"不支持的视频类型：{candidate.kind}")
+    if candidate.kind not in ("mp4", "photo"):
+        raise RuntimeError(f"不支持的媒体类型：{candidate.kind}")
     dest_path = Path(dest_path)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")

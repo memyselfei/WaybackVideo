@@ -18,10 +18,12 @@ from core import (
     download_video,
     format_size,
     guess_filename,
+    guess_photo_filename,
     make_sessions,
+    site_folder_name,
 )
 
-APP_TITLE = "Wayback 推特视频存档检测器"
+APP_TITLE = "Wayback 推特视频/照片存档检测器"
 BG = "#14161a"
 PANEL = "#1d2026"
 FG = "#e8eaed"
@@ -30,6 +32,12 @@ ACCENT = "#4f8cff"
 GREEN = "#42c47a"
 AMBER = "#e6b450"
 RED = "#ef6b6b"
+
+
+def format_speed(bytes_per_sec: float) -> str:
+    if bytes_per_sec <= 0:
+        return ""
+    return format_size(int(bytes_per_sec)) + "/s"
 
 
 class App:
@@ -101,10 +109,10 @@ class App:
         wrap = ttk.Frame(root, padding=(18, 14, 18, 12))
         wrap.pack(fill="both", expand=True)
 
-        ttk.Label(wrap, text="🐦 Wayback 推特视频存档检测器", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(wrap, text="🐦 Wayback 推特视频/照片存档检测器", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             wrap,
-            text="粘贴 Wayback 存档页链接（一行一条）→ 检测视频是否真的被存档 → 有就下载",
+            text="粘贴 Wayback 存档页链接（一行一条）→ 检测推文里的视频和照片是否真的被存档 → 有就下载（按网站分文件夹）",
             style="Sub.TLabel",
         ).pack(anchor="w", pady=(2, 8))
 
@@ -153,12 +161,29 @@ class App:
         self.btn_check = ttk.Button(btns, text="① 检测链接", style="Accent.TButton",
                                     command=self.start_check)
         self.btn_check.pack(side="left")
-        self.btn_download = ttk.Button(btns, text="② 下载可下载的视频",
+        self.btn_download = ttk.Button(btns, text="② 下载可下载的视频和照片",
                                        command=self.start_download, state="disabled")
         self.btn_download.pack(side="left", padx=(8, 0))
         ttk.Button(btns, text="清空", command=self.clear_all).pack(side="left", padx=(8, 0))
+
+        # 状态 + 进度条（百分比 + 速度）
         self.status_var = tk.StringVar(value="就绪")
-        ttk.Label(btns, textvariable=self.status_var, style="Sub.TLabel").pack(side="right")
+        ttk.Label(wrap, textvariable=self.status_var, style="Sub.TLabel").pack(
+            anchor="w", pady=(0, 4)
+        )
+        prog = ttk.Frame(wrap)
+        prog.pack(fill="x", pady=(0, 10))
+        self.progress_var = tk.DoubleVar(value=0.0)
+        self.progress_bar = ttk.Progressbar(
+            prog, variable=self.progress_var, maximum=100.0, mode="determinate"
+        )
+        self.progress_bar.pack(side="left", fill="x", expand=True)
+        self.percent_var = tk.StringVar(value="0%")
+        ttk.Label(prog, textvariable=self.percent_var, width=6,
+                  font=("Microsoft YaHei UI", 10, "bold")).pack(side="left", padx=(8, 0))
+        self.speed_var = tk.StringVar(value="")
+        ttk.Label(prog, textvariable=self.speed_var, style="Sub.TLabel",
+                  width=16).pack(side="left", padx=(4, 0))
 
         # 结果表格
         tree_holder = tk.Frame(wrap, bg=BG)
@@ -226,6 +251,11 @@ class App:
                     self._log(payload[0])
                 elif kind == "status":
                     self.status_var.set(payload[0])
+                elif kind == "progress":
+                    pct = max(0.0, min(100.0, float(payload[0])))
+                    self.progress_var.set(pct)
+                    self.percent_var.set(f"{pct:.0f}%")
+                    self.speed_var.set(payload[1] if len(payload) > 1 and payload[1] else "")
                 elif kind == "checked":
                     self._on_checked(payload[0])
                 elif kind == "done":
@@ -259,7 +289,7 @@ class App:
         state = "disabled" if busy else "normal"
         self.btn_check.configure(state=state)
         if not busy:
-            has_dl = any(r.has_downloadable for r in self.results)
+            has_dl = any(r.has_downloadable or r.has_downloadable_photo for r in self.results)
             self.btn_download.configure(state="normal" if has_dl else "disabled")
         else:
             self.btn_download.configure(state="disabled")
@@ -277,6 +307,9 @@ class App:
         self.log_text.configure(state="disabled")
         self.btn_download.configure(state="disabled")
         self.status_var.set("就绪")
+        self.progress_var.set(0.0)
+        self.percent_var.set("0%")
+        self.speed_var.set("")
 
     def start_check(self):
         if self.busy:
@@ -291,6 +324,9 @@ class App:
             self.tree.delete(item)
         self._set_busy(True)
         self.status_var.set(f"正在检测 {len(links)} 条链接…")
+        self.progress_var.set(0.0)
+        self.percent_var.set("0%")
+        self.speed_var.set("")
         self._log(f"开始检测 {len(links)} 条链接")
 
         def worker():
@@ -305,6 +341,8 @@ class App:
                     result = CheckResult(input_url=link, page_status="error",
                                          message=f"检测异常：{exc}")
                 self._enqueue("checked", result)
+                pct = idx / len(links) * 100
+                self._enqueue("progress", pct, f"已检测 {idx}/{len(links)}")
             self._enqueue("done", "check")
 
         self.worker = threading.Thread(target=worker, daemon=True)
@@ -324,8 +362,8 @@ class App:
             self._insert_row("❌ 失败", result.message, result.input_url, "bad")
             self._log(f"  ❌ {result.message}")
             return
-        if not result.candidates:
-            self._insert_row("⚠️ 无视频", result.message, result.input_url, "warn")
+        if not result.candidates and not result.photos:
+            self._insert_row("⚠️ 无媒体", result.message, result.input_url, "warn")
             self._log(f"  ⚠️ {result.message}")
             return
         for ci, cand in enumerate(result.candidates):
@@ -346,20 +384,41 @@ class App:
                 tag = "bad"
                 label = "❌ 出错"
             self._insert_row(label, f"{msg} [{cand.kind}]", cand.url, tag, (idx, ci))
+        for pi, photo in enumerate(result.photos, 1):
+            if photo.status == "available":
+                size = format_size(photo.size)
+                msg = "照片已存档，可下载" + (f"（约 {size}）" if size else "")
+                tag = "ok"
+                label = "✅ 照片"
+            elif photo.status == "not_archived":
+                msg = "照片未被存档" + (f"：{photo.detail}" if photo.detail else "")
+                tag = "warn"
+                label = "⚠️ 照片未存档"
+            else:
+                msg = "检查失败：" + (photo.detail or "")
+                tag = "bad"
+                label = "❌ 照片出错"
+            self._insert_row(label, f"{msg} [photo {pi}]", photo.url, tag, (idx, 1000 + pi))
         self._log(f"  {result.message}")
         if result.page_title:
             self._log(f"  页面标题：{result.page_title}")
 
     def _on_worker_done(self, kind: str):
         self._set_busy(False)
+        self.progress_var.set(100.0)
+        self.percent_var.set("100%")
         if kind == "check":
             total = len(self.results)
-            good = sum(1 for r in self.results if r.has_downloadable)
-            shell = sum(1 for r in self.results if r.page_status == "ok" and r.candidates and not r.has_downloadable)
-            self.status_var.set(f"检测完成：{total} 条，{good} 条可下载，{shell} 条空壳")
+            good = sum(1 for r in self.results if r.has_downloadable or r.has_downloadable_photo)
+            shell = sum(1 for r in self.results if r.page_status == "ok"
+                        and (r.candidates or r.photos)
+                        and not r.has_downloadable and not r.has_downloadable_photo)
+            self.status_var.set(f"检测完成：{total} 条，{good} 条有可下载媒体，{shell} 条空壳")
+            self.speed_var.set(f"共 {total} 条")
             self._log("检测完成。")
         else:
             self.status_var.set("下载完成")
+            self.speed_var.set("完成")
 
     def _on_double_click(self, _event=None):
         sel = self.tree.selection()
@@ -375,48 +434,94 @@ class App:
         if self.busy:
             return
         jobs = []
+        n_videos = 0
+        n_photos = 0
         for ri, result in enumerate(self.results):
+            site = site_folder_name(result)
+            video_dir = self.output_dir / site / "videos"
+            photo_dir = self.output_dir / site / "photos"
             ready = [c for c in result.candidates
                      if c.status == "available" and c.kind in ("mp4", "m3u8")]
             for k, cand in enumerate(ready, 1):
                 filename = guess_filename(result, cand, k if len(ready) > 1 else 0)
-                jobs.append((cand, self.output_dir / filename))
+                jobs.append((cand, video_dir / filename))
+                n_videos += 1
+            ready_photos = [p for p in result.photos if p.status == "available"]
+            for pi, photo in enumerate(ready_photos, 1):
+                filename = guess_photo_filename(result, photo, pi)
+                jobs.append((photo, photo_dir / filename))
+                n_photos += 1
         if not jobs:
-            messagebox.showinfo(APP_TITLE, "没有可下载的视频。")
+            messagebox.showinfo(APP_TITLE, "没有可下载的视频或照片。")
             return
         if not messagebox.askyesno(
-            APP_TITLE, f"将下载 {len(jobs)} 个视频到：\n{self.output_dir}\n\n继续？"
+            APP_TITLE,
+            f"将下载 {n_videos} 个视频、{n_photos} 张照片到：\n{self.output_dir}（按网站分文件夹）\n\n继续？"
         ):
             return
         self._set_busy(True)
         self.status_var.set("准备下载…")
-        self._log(f"开始下载 {len(jobs)} 个视频到 {self.output_dir}")
+        self.progress_var.set(0.0)
+        self.percent_var.set("0%")
+        self.speed_var.set("")
+        self._log(f"开始下载 {n_videos} 个视频、{n_photos} 张照片到 {self.output_dir}")
 
         def worker():
+            import time
             mode, manual = self._proxy_args()
             primary, fallback = make_sessions(mode, manual)
             ok = 0
+            total_jobs = len(jobs)
             for i, (cand, dest) in enumerate(jobs, 1):
-                self._enqueue("log", f"下载 [{i}/{len(jobs)}] → {dest.name}")
-                self._enqueue("status", f"下载中 {i}/{len(jobs)}…")
-                last_report = {"t": 0.0}
+                try:
+                    rel = dest.relative_to(self.output_dir)
+                except ValueError:
+                    rel = dest.name
+                self._enqueue("log", f"下载 [{i}/{total_jobs}] → {rel}")
+                self._enqueue("status", f"下载中 {i}/{total_jobs}…")
+                self._enqueue("progress", (i - 1) / total_jobs * 100, "")
+                job_start = time.time()
+                state = {"last_ui": 0.0, "done_bytes": 0}
 
-                def cb(done, total, _i=i, _name=dest.name):
-                    import time
+                def cb(done, total, extra=0, _i=i, _name=str(rel),
+                       _kind=cand.kind, _state=state, _start=job_start):
                     now = time.time()
-                    if now - last_report["t"] > 0.5:
-                        last_report["t"] = now
-                        if total:
-                            self._enqueue("status", f"下载中 {_i}/{len(jobs)}：{_name} {done * 100 // total}%")
+                    if _kind == "m3u8":
+                        frac = (done / total) if total else 0.0
+                        bytes_done = float(extra or 0)
+                    else:
+                        frac = (done / total) if total else 0.0
+                        bytes_done = float(done or 0)
+                    _state["done_bytes"] = bytes_done
+                    elapsed = now - _start
+                    speed = bytes_done / elapsed if elapsed > 0.15 and bytes_done > 0 else 0.0
+                    overall = ((_i - 1) + max(0.0, min(1.0, frac))) / total_jobs * 100
+                    if now - _state["last_ui"] >= 0.25:
+                        _state["last_ui"] = now
+                        sp = format_speed(speed)
+                        self._enqueue("progress", overall, sp)
+                        if frac > 0:
+                            part = f" {frac * 100:.0f}%"
+                        elif bytes_done > 0:
+                            part = f" {format_size(int(bytes_done))}"
                         else:
-                            self._enqueue("status", f"下载中 {_i}/{len(jobs)}：{_name} {format_size(done)}")
+                            part = ""
+                        self._enqueue("status",
+                                      f"下载中 {_i}/{total_jobs}：{_name}{part}" + (f" · {sp}" if sp else ""))
+
                 try:
                     saved = download_video(cand, dest, primary, cb, fallback)
                     ok += 1
-                    self._enqueue("log", f"  ✅ 已保存：{saved}")
+                    try:
+                        saved_rel = saved.relative_to(self.output_dir)
+                    except ValueError:
+                        saved_rel = saved.name
+                    self._enqueue("log", f"  ✅ 已保存：{saved_rel}")
                 except Exception as exc:
-                    self._enqueue("log", f"  ❌ {dest.name} 失败：{exc}")
-            self._enqueue("log", f"下载结束：成功 {ok}/{len(jobs)}")
+                    self._enqueue("log", f"  ❌ {rel} 失败：{exc}")
+                self._enqueue("progress", i / total_jobs * 100,
+                              f"已完成 {i}/{total_jobs}")
+            self._enqueue("log", f"下载结束：成功 {ok}/{total_jobs}")
             self._enqueue("done", "download")
 
         self.worker = threading.Thread(target=worker, daemon=True)
