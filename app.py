@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import queue
+import sys
 import threading
 import webbrowser
 from pathlib import Path
@@ -58,7 +59,7 @@ class App:
     def _base_dir() -> Path:
         # PyInstaller 打包后以 exe 所在目录为输出根目录
         if getattr(os, "frozen", False):
-            return Path(os.path.dirname(os.path.abspath(os.sys.executable)))
+            return Path(os.path.dirname(os.path.abspath(sys.executable)))
         return Path(os.path.dirname(os.path.abspath(__file__)))
 
     def _style(self):
@@ -372,13 +373,11 @@ class App:
         if self.busy:
             return
         jobs = []
-        counter = 0
         for ri, result in enumerate(self.results):
-            for ci, cand in enumerate(result.candidates):
-                if cand.status == "available" and cand.kind == "mp4":
-                    counter += 1
-                    filename = guess_filename(result, cand, counter if counter > 1 else 0)
-                    jobs.append((cand, self.output_dir / filename))
+            ready = [c for c in result.candidates if c.status == "available" and c.kind == "mp4"]
+            for k, cand in enumerate(ready, 1):
+                filename = guess_filename(result, cand, k if len(ready) > 1 else 0)
+                jobs.append((cand, self.output_dir / filename))
         if not jobs:
             messagebox.showinfo(APP_TITLE, "没有可下载的 mp4。")
             return
