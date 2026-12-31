@@ -4,6 +4,7 @@ from core import (
     parse_wayback_url, format_size, parse_master_playlist, parse_media_playlist,
     site_folder_name, guess_photo_filename,
     extract_target_url, _parse_cdx_rows, _target_variants, snapshot_page_url,
+    pick_snapshots,
 )
 
 
@@ -135,6 +136,21 @@ def test_parse_cdx_rows_and_variants():
     assert variants == [
         "https://twitter.com/u/status/123",
         "https://x.com/u/status/123",
+    ]
+
+
+def test_pick_snapshots_modes():
+    rows = [
+        ["timestamp", "original", "statuscode", "mimetype", "length"],
+        ["20210829123456", "https://twitter.com/u/status/1", "200", "text/html", "1"],
+        ["20210830112233", "https://twitter.com/u/status/1", "200", "text/html", "1"],
+        ["20210831190000", "https://twitter.com/u/status/1", "404", "text/html", "1"],
+    ]
+    snaps = _parse_cdx_rows(rows)
+    assert [s.timestamp for s in pick_snapshots(snaps, "保留最新")] == ["20210830112233"]
+    assert [s.timestamp for s in pick_snapshots(snaps, "保留最旧")] == ["20210829123456"]
+    assert [s.timestamp for s in pick_snapshots(snaps, "全部保留")] == [
+        "20210829123456", "20210830112233",
     ]
 
 

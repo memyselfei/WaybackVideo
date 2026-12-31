@@ -24,6 +24,7 @@ from core import (
     format_size,
     guess_filename,
     guess_photo_filename,
+    pick_snapshots,
     resolve_snapshots,
     make_sessions,
     site_folder_name,
@@ -191,7 +192,7 @@ class App:
         ttk.Label(wrap, text="🐦 Wayback 推特视频/照片存档检测器", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             wrap,
-            text="粘贴 Wayback 链接、日历页链接或原推链接（一行一条）→ 先列出全部存档时间供选择（可全选）→ 检测并下载视频/照片",
+            text="粘贴 Wayback 链接、日历页链接或原推链接（一行一条）→ 按「存档时间」策略自动选快照 → 检测并下载视频/照片",
             style="Sub.TLabel",
         ).pack(anchor="w", pady=(2, 8))
 
@@ -214,6 +215,14 @@ class App:
         # 选项行
         opt = ttk.Frame(wrap)
         opt.pack(fill="x", pady=(10, 8))
+        ttk.Label(opt, text="存档时间：").pack(side="left")
+        self.snapshot_mode_var = tk.StringVar(value="保留最新")
+        self.snapshot_combo = ttk.Combobox(
+            opt, textvariable=self.snapshot_mode_var,
+            values=["保留最新", "保留最旧", "全部保留"],
+            state="readonly", width=9,
+        )
+        self.snapshot_combo.pack(side="left", padx=(0, 14))
         ttk.Label(opt, text="网络：").pack(side="left")
         self.proxy_var = tk.StringVar(value="自动")
         self.proxy_combo = ttk.Combobox(
@@ -516,6 +525,7 @@ class App:
         state = "disabled" if busy else "normal"
         self.btn_check.configure(state=state)
         self.btn_choose.configure(state=state)
+        self.snapshot_combo.configure(state="disabled" if busy else "readonly")
         if not busy:
             has_dl = any(r.has_downloadable or r.has_downloadable_photo for r in self.results)
             self.btn_download.configure(state="normal" if has_dl else "disabled")
@@ -553,11 +563,12 @@ class App:
         for item in self.tree.get_children():
             self.tree.delete(item)
         self._set_busy(True)
+        snapshot_mode = self.snapshot_mode_var.get()
         self.status_var.set(f"正在解析 {len(links)} 条链接的存档时间…")
         self.progress_var.set(0.0)
         self.percent_var.set("0%")
         self.speed_var.set("")
-        self._log(f"开始解析 {len(links)} 条链接的全部存档时间")
+        self._log(f"开始解析 {len(links)} 条链接的全部存档时间（策略：{snapshot_mode}）")
 
         def worker():
             mode, manual = self._proxy_args()
@@ -577,15 +588,11 @@ class App:
                     self._enqueue("checked", result)
                     continue
 
-                state = {"event": threading.Event(), "value": None}
-                self.choice_states[idx] = state
-                self._enqueue("choose", idx, idx, len(links), link, snaps)
-                state["event"].wait()
-                self.choice_states.pop(idx, None)
-                picked = state.get("value") or []
-                if not picked:
-                    self._enqueue("log", "  未选择存档时间，已跳过。")
-                    continue
+                picked = pick_snapshots(snaps, snapshot_mode)
+                self._enqueue(
+                    "log",
+                    f"  找到 {len(snaps)} 个存档时间，策略「{snapshot_mode}」→ 保留 {len(picked)} 个",
+                )
                 for snap in picked:
                     original = snap.original or target or ""
                     key = (snap.timestamp, original.lower())
@@ -600,7 +607,7 @@ class App:
                 self._enqueue("done", "check")
                 return
 
-            self._enqueue("log", f"开始检测选中的 {total_jobs} 个存档快照")
+            self._enqueue("log", f"开始检测按策略保留的 {total_jobs} 个存档快照")
             for j, (snap, target) in enumerate(chosen_jobs, 1):
                 self._enqueue("status", f"检测快照 {j}/{total_jobs}：{snap.display_time}…")
                 try:

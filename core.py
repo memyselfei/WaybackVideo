@@ -276,6 +276,21 @@ def resolve_snapshots(url: str, session: requests.Session,
     return target, snaps, ""
 
 
+def pick_snapshots(snapshots: List[SnapshotInfo], mode: str = "保留最新") -> List[SnapshotInfo]:
+    """按统一策略从全部存档时间里挑：保留最新 / 保留最旧 / 全部保留。"""
+    if not snapshots:
+        return []
+    valid = [s for s in snapshots if s.statuscode in ("", "200")]
+    pool = valid or list(snapshots)
+    if mode in ("全部保留", "all"):
+        return list(pool)
+    if mode in ("保留最旧", "oldest"):
+        return [pool[0]]
+    if mode in ("保留最新", "latest"):
+        return [pool[-1]]
+    return [pool[-1]]
+
+
 def analyze_snapshot(snapshot: SnapshotInfo, target_url: str,
                      session: requests.Session,
                      fallback_session: Optional[requests.Session] = None) -> CheckResult:
