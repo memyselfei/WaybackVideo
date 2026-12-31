@@ -64,7 +64,8 @@ class App:
         self.cancel_flag = threading.Event()
 
         self.base_dir = self._base_dir()
-        self.config_path = self.base_dir / "wayback_config.json"
+        self.config_path = self._config_dir() / "config.json"
+        self.legacy_config_path = self.base_dir / "wayback_config.json"
         self.output_dir = self._load_output_dir()
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -79,23 +80,46 @@ class App:
             return Path(os.path.dirname(os.path.abspath(sys.executable)))
         return Path(os.path.dirname(os.path.abspath(__file__)))
 
+    @staticmethod
+    def _config_dir() -> Path:
+        # 配置放 APPDATA，避免 exe 在临时目录运行时设置也跟着丢
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return Path(appdata) / "WaybackVideo"
+        return Path.home() / ".config" / "WaybackVideo"
+
     def _default_output_dir(self) -> Path:
-        return self.base_dir / "output"
+        # 默认放「文档\WaybackVideo」，不跟随 exe 所在目录（避免 exe 在临时目录时文件被清掉）
+        docs = Path.home() / "Documents"
+        if not docs.exists():
+            docs = Path.home()
+        return docs / "WaybackVideo"
 
     def _load_output_dir(self) -> Path:
-        try:
-            data = json.loads(self.config_path.read_text(encoding="utf-8"))
-            saved = str(data.get("output_dir") or "").strip()
-            if saved:
+        for cfg in (self.config_path, self.legacy_config_path):
+            try:
+                data = json.loads(cfg.read_text(encoding="utf-8"))
+                saved = str(data.get("output_dir") or "").strip()
+                if not saved:
+                    continue
                 p = Path(saved).expanduser()
-                if p.is_absolute():
-                    return p
-        except Exception:
-            pass
+                if not p.is_absolute():
+                    continue
+                temp_env = os.environ.get("TEMP") or os.environ.get("TMP")
+                if temp_env:
+                    try:
+                        p.resolve().relative_to(Path(temp_env).resolve())
+                        continue  # 旧配置指向临时目录，不采用
+                    except ValueError:
+                        pass
+                return p
+            except Exception:
+                continue
         return self._default_output_dir()
 
     def _save_output_dir(self):
         try:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
             self.config_path.write_text(
                 json.dumps({"output_dir": str(self.output_dir)}, ensure_ascii=False, indent=2),
                 encoding="utf-8",
@@ -106,7 +130,7 @@ class App:
     def choose_output_dir(self):
         if self.busy:
             return
-        initial = str(self.output_dir if self.output_dir.exists() else self.base_dir)
+        initial = str(self.output_dir if self.output_dir.exists() else Path.home())
         chosen = filedialog.askdirectory(
             title="选择保存文件夹（里面会自动按网站分 videos / photos）",
             initialdir=initial,
