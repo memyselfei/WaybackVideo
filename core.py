@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html as html_lib
+import json
 import os
 import re
 import shutil
@@ -39,6 +40,24 @@ PHOTO_URL_RE = re.compile(
 PHOTO_ID_RE = re.compile(r"pbs\.twimg\.com/media/([A-Za-z0-9_-]+)")
 STATUS_ID_RE = re.compile(r"/status(?:es)?/(\d+)", re.I)
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+
+
+@dataclass
+class SnapshotInfo:
+    timestamp: str
+    original: str = ""
+    statuscode: str = ""
+    mimetype: str = ""
+    length: Optional[int] = None
+
+    @property
+    def display_time(self) -> str:
+        ts = self.timestamp
+        if len(ts) >= 14:
+            return f"{ts[0:4]}-{ts[4:6]}-{ts[6:8]} {ts[8:10]}:{ts[10:12]}:{ts[12:14]}"
+        if len(ts) >= 8:
+            return f"{ts[0:4]}-{ts[4:6]}-{ts[6:8]}"
+        return ts
 
 
 @dataclass
@@ -89,6 +108,180 @@ def parse_wayback_url(url: str):
     if not m:
         return None
     return m.group(1), m.group(3)
+
+
+WAYBACK_ANY_RE = re.compile(
+    r"^https?://(?:web\.)?archive\.org/web/[^/\s]+/(.+)$", re.I
+)
+WAYBACK_TS_RE = re.compile(r"^https?://(?:web\.)?archive\.org/web/(\d{8,14})", re.I)
+
+
+def extract_target_url(url: str) -> Optional[str]:
+    """从 Wayback 链接、日历页链接或原推链接中提取被存档的目标地址。"""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    if raw.lower().startswith(("web.archive.org/", "archive.org/web/")):
+        raw = "https://" + raw.lstrip("/")
+    m = WAYBACK_ANY_RE.match(raw)
+    if m:
+        raw = m.group(1).strip()
+        if not raw.lower().startswith(("http://", "https://")):
+            raw = "https://" + raw.lstrip("/")
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    return raw
+
+
+def _target_variants(target: str) -> List[str]:
+    """推特/x 的常见域名互相回退；去掉状态页无意义的查询参数。"""
+    parsed = urlparse(target)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or "/"
+    is_twitter = (
+        host in ("twitter.com", "x.com", "mobile.twitter.com", "www.twitter.com", "www.x.com")
+        or host.endswith(".twitter.com")
+    )
+    if not is_twitter:
+        return [target]
+    query = "" if "/status" in path.lower() else parsed.query
+    variants = []
+
+    def add(h: str):
+        u = f"https://{h}{path}" + (f"?{query}" if query else "")
+        if u not in variants:
+            variants.append(u)
+
+    if "/status" in path.lower():
+        for h in ("twitter.com", "x.com"):
+            add(h)
+    else:
+        if host.startswith("mobile."):
+            add(host[len("mobile."):])
+        elif host.startswith("www."):
+            add(host[len("www."):])
+        else:
+            add(host)
+    return variants or [target]
+
+
+def snapshot_page_url(timestamp: str, original_url: str) -> str:
+    return f"https://web.archive.org/web/{timestamp}/{original_url}"
+
+
+CDX_URL = "https://web.archive.org/cdx/search/cdx"
+
+
+def _parse_cdx_rows(rows) -> List[SnapshotInfo]:
+    if not rows or not isinstance(rows, list):
+        return []
+    if rows and all(isinstance(x, str) for x in rows[0]):
+        header = [x.strip().lower() for x in rows[0]]
+        data_rows = rows[1:]
+    else:
+        header = ["timestamp", "original", "statuscode", "mimetype", "length"]
+        data_rows = rows
+    idx = {name: i for i, name in enumerate(header)}
+    out: List[SnapshotInfo] = []
+    seen = set()
+    for row in data_rows:
+        if not isinstance(row, list):
+            continue
+
+        def cell(name: str) -> str:
+            i = idx.get(name)
+            if i is None or i >= len(row):
+                return ""
+            return str(row[i] or "").strip()
+
+        ts = re.sub(r"\D", "", cell("timestamp"))
+        if len(ts) < 8:
+            continue
+        if len(ts) == 8:
+            ts += "000000"
+        ts = ts[:14]
+        if ts in seen:
+            continue
+        seen.add(ts)
+        length_raw = cell("length")
+        length = int(length_raw) if length_raw.isdigit() else None
+        out.append(SnapshotInfo(
+            timestamp=ts,
+            original=cell("original"),
+            statuscode=cell("statuscode"),
+            mimetype=cell("mimetype") or "text/html",
+            length=length,
+        ))
+    out.sort(key=lambda s: s.timestamp)
+    return out
+
+
+def _fetch_cdx(target: str, sessions: List[requests.Session], limit: int = 2000):
+    params = {
+        "url": target,
+        "output": "json",
+        "fl": "timestamp,original,statuscode,mimetype,length",
+        "collapse": "timestamp:14",
+        "limit": str(limit),
+    }
+    last_err = ""
+    for sess in sessions:
+        try:
+            resp = sess.get(CDX_URL, params=params, timeout=25)
+            if resp.status_code != 200:
+                last_err = f"CDX HTTP {resp.status_code}"
+                continue
+            text = resp.text.strip()
+            if not text:
+                return [], None
+            rows = json.loads(text)
+            return _parse_cdx_rows(rows), None
+        except (requests.RequestException, ValueError) as exc:
+            last_err = f"CDX 请求失败：{str(exc)[:160]}"
+    return None, last_err or "CDX 请求失败"
+
+
+def resolve_snapshots(url: str, session: requests.Session,
+                      fallback_session: Optional[requests.Session] = None,
+                      limit: int = 2000):
+    """查询链接对应页面的全部 Wayback 存档时间。
+
+    返回 (target_url, snapshots, error_message)。
+    """
+    target = extract_target_url(url)
+    if not target:
+        return None, [], "不是支持的链接（请粘贴推特原推或 Wayback 存档链接）"
+    sessions = [session] + ([fallback_session] if fallback_session is not None else [])
+    variants = _target_variants(target)
+    all_snaps: dict[str, SnapshotInfo] = {}
+    last_err = ""
+    for variant in variants:
+        rows, err = _fetch_cdx(variant, sessions, limit=limit)
+        if err:
+            last_err = err
+            # 主域名都连不上通常是网络/代理问题，换 x.com/twitter.com 也一样超时
+            break
+        for snap in rows or []:
+            if not snap.original:
+                snap.original = variant
+            if snap.timestamp not in all_snaps:
+                all_snaps[snap.timestamp] = snap
+        if all_snaps:
+            break
+    snaps = sorted(all_snaps.values(), key=lambda s: s.timestamp)
+    if not snaps:
+        msg = last_err or "没有找到这条链接的 Wayback 存档时间"
+        return target, [], msg
+    return target, snaps, ""
+
+
+def analyze_snapshot(snapshot: SnapshotInfo, target_url: str,
+                     session: requests.Session,
+                     fallback_session: Optional[requests.Session] = None) -> CheckResult:
+    original = snapshot.original or target_url
+    url = snapshot_page_url(snapshot.timestamp, original)
+    return analyze_link(url, session, fallback_session)
 
 
 def detect_proxy():

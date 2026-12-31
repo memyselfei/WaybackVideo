@@ -3,6 +3,7 @@ from core import (
     extract_video_candidates, extract_photo_groups, guess_filename, CheckResult,
     parse_wayback_url, format_size, parse_master_playlist, parse_media_playlist,
     site_folder_name, guess_photo_filename,
+    extract_target_url, _parse_cdx_rows, _target_variants, snapshot_page_url,
 )
 
 
@@ -102,6 +103,39 @@ def test_site_folder_and_photo_filename():
     group = extract_photo_groups('<img src="https://pbs.twimg.com/media/XYZ?format=png&name=orig">', "20240101000000")
     photo = group[0][0]
     assert guess_photo_filename(r1, photo, 2) == "tweet_777888_p2.png"
+
+
+def test_extract_target_and_snapshot_url():
+    assert extract_target_url(
+        "https://web.archive.org/web/20210829123456/https://twitter.com/user/status/123"
+    ) == "https://twitter.com/user/status/123"
+    assert extract_target_url(
+        "https://web.archive.org/web/2021*/https://x.com/user/status/123?s=20"
+    ) == "https://x.com/user/status/123?s=20"
+    assert extract_target_url("https://twitter.com/user/status/123") == \
+        "https://twitter.com/user/status/123"
+    assert extract_target_url("not a url") is None
+    assert snapshot_page_url("20210829123456", "https://twitter.com/u/status/1") == \
+        "https://web.archive.org/web/20210829123456/https://twitter.com/u/status/1"
+
+
+def test_parse_cdx_rows_and_variants():
+    rows = [
+        ["timestamp", "original", "statuscode", "mimetype", "length"],
+        ["20210829123456", "https://twitter.com/u/status/1", "200", "text/html", "1234"],
+        ["20210829123456", "https://twitter.com/u/status/1", "301", "text/html", "100"],
+        ["20210830112233", "https://twitter.com/u/status/1", "200", "text/html", ""],
+    ]
+    snaps = _parse_cdx_rows(rows)
+    assert [s.timestamp for s in snaps] == ["20210829123456", "20210830112233"]
+    assert snaps[0].statuscode == "200"
+    assert snaps[0].length == 1234
+    assert snaps[0].display_time == "2021-08-29 12:34:56"
+    variants = _target_variants("https://x.com/u/status/123?s=20")
+    assert variants == [
+        "https://twitter.com/u/status/123",
+        "https://x.com/u/status/123",
+    ]
 
 
 def test_parse_media_playlist():
