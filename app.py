@@ -2,6 +2,7 @@
 """Wayback 推特视频存档检测器 — Windows 桌面小工具。"""
 from __future__ import annotations
 
+import json
 import os
 import queue
 import sys
@@ -63,7 +64,8 @@ class App:
         self.cancel_flag = threading.Event()
 
         self.base_dir = self._base_dir()
-        self.output_dir = self.base_dir / "output"
+        self.config_path = self.base_dir / "wayback_config.json"
+        self.output_dir = self._load_output_dir()
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         self._style()
@@ -76,6 +78,52 @@ class App:
         if getattr(os, "frozen", False):
             return Path(os.path.dirname(os.path.abspath(sys.executable)))
         return Path(os.path.dirname(os.path.abspath(__file__)))
+
+    def _default_output_dir(self) -> Path:
+        return self.base_dir / "output"
+
+    def _load_output_dir(self) -> Path:
+        try:
+            data = json.loads(self.config_path.read_text(encoding="utf-8"))
+            saved = str(data.get("output_dir") or "").strip()
+            if saved:
+                p = Path(saved).expanduser()
+                if p.is_absolute():
+                    return p
+        except Exception:
+            pass
+        return self._default_output_dir()
+
+    def _save_output_dir(self):
+        try:
+            self.config_path.write_text(
+                json.dumps({"output_dir": str(self.output_dir)}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def choose_output_dir(self):
+        if self.busy:
+            return
+        initial = str(self.output_dir if self.output_dir.exists() else self.base_dir)
+        chosen = filedialog.askdirectory(
+            title="选择保存文件夹（里面会自动按网站分 videos / photos）",
+            initialdir=initial,
+            mustexist=True,
+        )
+        if not chosen:
+            return
+        new_dir = Path(chosen).expanduser()
+        try:
+            new_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            messagebox.showerror(APP_TITLE, f"无法使用这个文件夹：\n{new_dir}\n\n{exc}")
+            return
+        self.output_dir = new_dir
+        self.output_var.set(str(self.output_dir))
+        self._save_output_dir()
+        self._log(f"保存文件夹已切换为：{self.output_dir}")
 
     def _style(self):
         style = ttk.Style(self.root)
@@ -160,7 +208,22 @@ class App:
         ttk.Label(opt, text="（自动 = 系统代理/Clash 常见端口）",
                   style="Sub.TLabel").pack(side="left", padx=(8, 0))
 
-        ttk.Button(opt, text="打开输出文件夹", command=self._open_output).pack(side="right")
+        # 保存文件夹
+        save_row = ttk.Frame(wrap)
+        save_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(save_row, text="保存到：").pack(side="left")
+        self.output_var = tk.StringVar(value=str(self.output_dir))
+        self.output_entry = tk.Entry(
+            save_row, textvariable=self.output_var, state="readonly",
+            readonlybackground=PANEL, fg=FG, relief="flat",
+            font=("Microsoft YaHei UI", 9),
+        )
+        self.output_entry.pack(side="left", fill="x", expand=True, padx=(0, 8), ipady=4)
+        self.btn_choose = ttk.Button(save_row, text="选择文件夹…",
+                                     command=self.choose_output_dir)
+        self.btn_choose.pack(side="left")
+        ttk.Button(save_row, text="打开文件夹",
+                   command=self._open_output).pack(side="left", padx=(8, 0))
 
         # 按钮行
         btns = ttk.Frame(wrap)
@@ -428,6 +491,7 @@ class App:
         self.busy = busy
         state = "disabled" if busy else "normal"
         self.btn_check.configure(state=state)
+        self.btn_choose.configure(state=state)
         if not busy:
             has_dl = any(r.has_downloadable or r.has_downloadable_photo for r in self.results)
             self.btn_download.configure(state="normal" if has_dl else "disabled")
@@ -748,6 +812,7 @@ class App:
 
     def _open_output(self):
         try:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
             os.startfile(str(self.output_dir))  # type: ignore[attr-defined]
         except Exception:
             webbrowser.open(self.output_dir.as_uri())
